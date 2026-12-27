@@ -1,0 +1,106 @@
+---
+- name: Install Prometheus and node_exporter
+  hosts: monitoring
+  become: true
+  vars:
+    prom_version: "3.13.7"
+    node_version: "1.13.1"
+    gh: "https://github.com/prometheus"
+
+  tasks:
+    - name: Create service users
+      ansible.builtin.user:
+        name: "{{ item }}"
+        system: true
+        create_home: false
+        shell: /usr/sbin/nologin
+      loop: [prometheus, node_exporter]
+
+    - name: Create Prometheus directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: prometheus
+        group: prometheus
+        mode: "0755"
+      loop: [/etc/prometheus, /var/lib/prometheus]
+
+    - name: Download and unpack Prometheus
+      ansible.builtin.unarchive:
+        src: "{{ gh }}/prometheus/releases/download/v{{ prom_version }}/prometheus-{{ prom_version }}.linux-amd64.tar.gz"
+        dest: /opt
+        remote_src: true
+        creates: "/opt/prometheus-{{ prom_version }}.linux-amd64"
+
+    - name: Download and unpack node_exporter
+      ansible.builtin.unarchive:
+        src: "{{ gh }}/node_exporter/releases/download/v{{ node_version }}/node_exporter-{{ node_version }}.linux-amd64.tar.gz"
+        dest: /opt
+        remote_src: true
+        creates: "/opt/node_exporter-{{ node_version }}.linux-amd64"
+
+    - name: Install binaries
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "/usr/local/bin/{{ item.name }}"
+        remote_src: true
+        mode: "0755"
+      loop:
+        - { name: prometheus, src: "/opt/prometheus-{{ prom_version }}.linux-amd64/prometheus" }
+        - { name: promtool, src: "/opt/prometheus-{{ prom_version }}.linux-amd64/promtool" }
+        - { name: node_exporter, src: "/opt/node_exporter-{{ node_version }}.linux-amd64/node_exporter" }
+      notify: Restart services
+
+    - name: Copy alert rules
+      ansible.builtin.copy:
+        src: ../monitoring/alert.rules.yml
+        dest: /etc/prometheus/alert.rules.yml
+        mode: "0644"
+      notify: Restart services
+
+    - name: Copy Prometheus configuration
+      ansible.builtin.copy:
+        src: ../monitoring/prometheus.yml
+        dest: /etc/prometheus/prometheus.yml
+        mode: "0644"
+        validate: /usr/local/bin/promtool check config %s
+      notify: Restart services
+
+    - name: Create systemd units
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/{{ item.name }}.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description={{ item.name }}
+          After=network-online.target
+
+          [Service]
+          User={{ item.name }}
+          ExecStart={{ item.cmd }}
+          Restart=on-failure
+
+          [Install]
+          WantedBy=multi-user.target
+      loop:
+        - name: prometheus
+          cmd: /usr/local/bin/prometheus --config.file=/etc/prometheus/prometheus.yml --storage.tsdb.path=/var/lib/prometheus
+        - name: node_exporter
+          cmd: /usr/local/bin/node_exporter
+      notify: Restart services
+
+    - name: Enable and start services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+        daemon_reload: true
+      loop: [prometheus, node_exporter]
+
+  handlers:
+    - name: Restart services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        state: restarted
+        daemon_reload: true
+      loop: [prometheus, node_exporter]
